@@ -30,7 +30,7 @@
       { t: "四季周期地图 · 七种周期理论", href: "https://xihongactuary.github.io/investment-kb/cycle-kb/theory.html" },
       { t: "本站 · 趋势中枢", href: "trend.html" } ] },
     { id: "diniw", title: "美元指数", icon: "💵", note:
-      "海外加息预期升温、美元偏强——人民币资产配置需把汇率纳入考量。此卡暂无实时源，显示快照数据。", curveProxy: "曲线为美元兑人民币汇率代理", links: [
+      "海外加息预期升温、美元偏强——人民币资产配置需把汇率纳入考量。价格为快照值，曲线（美元兑人民币代理）已实时更新。", curveProxy: "曲线为美元兑人民币汇率代理（实时）", links: [
       { t: "四季周期地图 · 慢变量结构", href: "https://xihongactuary.github.io/investment-kb/cycle-kb/structure.html" },
       { t: "本站 · 趋势中枢", href: "trend.html" },
       { t: "本站 · 投资中枢", href: "invest.html" } ] },
@@ -291,9 +291,10 @@
       if (stamp) {
         stamp.innerHTML = ok
           ? '<span class="dot" style="background:#2f6b5a"></span>实时行情已刷新 · ' +
-            new Date().toLocaleTimeString("zh-CN") + " · 数据源：腾讯行情"
+            new Date().toLocaleTimeString("zh-CN") + " · 数据源：腾讯行情 · 曲线同步更新中…"
           : '<span class="dot"></span>实时源不可用 · 正在展示快照数据';
       }
+      if (ok) refreshKlines();
     }
     s.charset = "gbk";
     s.src = "https://qt.gtimg.cn/q=sh000001,sh000300,usIXIC,hf_GC&t=" +
@@ -315,6 +316,118 @@
     document.head.appendChild(s);
   }
   window.MarketRefresh = tryRealtime;
+
+  // ---------- K线实时：曲线跟随实时更新（腾讯 ifzq JSONP / 新浪外汇 JSONP） ----------
+  // 快照仍作兜底：任何一条拉取失败，曲线保持快照数据
+  var KL_SRC = {
+    sh000001: { code: "sh000001" },
+    sh000300: { code: "sh000300" },
+    gold: { code: "sh518880" },
+    ixic: { code: "usIXIC" },
+    diniw: { sina: true }
+  };
+
+  function jsonpLoad(src, timeoutMs, cb) {
+    var s = document.createElement("script");
+    var done = false;
+    var timer = setTimeout(function () {
+      if (!done) { done = true; cb(null); }
+    }, timeoutMs || 8000);
+    s.onload = function () { if (!done) { done = true; clearTimeout(timer); cb(true); } };
+    s.onerror = function () { if (!done) { done = true; clearTimeout(timer); cb(null); } };
+    s.charset = "utf-8";
+    s.src = src;
+    document.head.appendChild(s);
+  }
+
+  function monthlyJS(rows, years) {
+    if (!rows || !rows.length) return [];
+    var y0 = new Date().getFullYear() - years;
+    var out = [], cur = null, last = null;
+    rows.forEach(function (r) {
+      var ym = String(r[0]).slice(0, 7);
+      if (cur === null) cur = ym;
+      if (ym !== cur) { out.push(last); cur = ym; }
+      last = [r[0], r[2]];
+    });
+    if (last) out.push(last);
+    return out.filter(function (p) { return parseInt(p[0], 10) >= y0; });
+  }
+
+  function fetchKlineOne(id, onDone) {
+    var src = KL_SRC[id];
+    var st = state[id];
+    if (!src || !st) { onDone(); return; }
+    if (src.sina) {
+      // 新浪外汇 JSONP：脚本内容为 var t=("行|行|…")，注入后读 window.t
+      window.t = undefined;
+      jsonpLoad("https://vip.stock.finance.sina.com.cn/forex/api/jsonp.php/var%20t=/NewForexService.getDayKLine?symbol=fx_susdcny&t=" +
+        Date.now(), 9000, function (ok) {
+        var raw = window.t;
+        if (ok && typeof raw === "string" && raw.length > 10) {
+          var all = [];
+          raw.replace(/"/g, "").split("|").forEach(function (r) {
+            var p = r.split(",");
+            if (p.length >= 5 && p[0]) all.push([p[0], parseFloat(p[2])]);
+          });
+          if (all.length > 5) {
+            st.series30 = all.slice(-30);
+            st.seriesLong = { "3y": monthlyJS(all, 3), "5y": monthlyJS(all, 5), "10y": monthlyJS(all, 10) };
+            st.klineFresh = true;
+            redrawBy(id);
+          }
+        }
+        window.t = undefined;
+        onDone();
+      });
+      return;
+    }
+    var code = src.code;
+    function part(kind) {
+      var wname = "kline_" + id + "_" + kind;
+      var param = kind === "day" ? code + ",day,,,40,qfq" : code + ",week,,,560,qfq";
+      window[wname] = undefined;
+      jsonpLoad("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=" + param +
+        "&_var=" + wname + "&t=" + Date.now(), 9000, function (ok) {
+        var data = window[wname];
+        var got = false;
+        if (ok && data && data.data && data.data[code]) {
+          var node = data.data[code];
+          if (kind === "day") {
+            var rows = (node.day || node.qfqday || []).map(function (r) {
+              return [r[0], r[2]];
+            });
+            if (rows.length > 5) { st.series30 = rows; got = true; }
+          } else {
+            var wk = node.week || node.qfqweek || [];
+            if (wk.length > 10) {
+              st.seriesLong = { "3y": monthlyJS(wk, 3), "5y": monthlyJS(wk, 5), "10y": monthlyJS(wk, 10) };
+              got = true;
+            }
+          }
+        }
+        window[wname] = undefined;
+        if (kind === "day") { part("week"); return; }
+        if (got) { st.klineFresh = true; redrawBy(id); }
+        onDone();
+      });
+    }
+    part("day");
+  }
+
+  var klFetching = false;
+  function refreshKlines() {
+    if (klFetching) return;
+    var ids = Object.keys(KL_SRC).filter(function (id) { return state[id]; });
+    klFetching = true;
+    (function next(i) {
+      if (i >= ids.length) { klFetching = false; return; }
+      fetchKlineOne(ids[i], function () {
+        setTimeout(function () { next(i + 1); }, 150);
+      });
+    })(0);
+  }
+  window.MarketRefreshKlines = refreshKlines;
 
   document.addEventListener("DOMContentLoaded", function () {
     var btn = document.getElementById("btn-refresh");
